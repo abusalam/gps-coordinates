@@ -3,6 +3,7 @@ package com.github.abusalam.gps_coordinates
 import android.annotation.SuppressLint
 import android.app.Application
 import android.content.Context
+import android.content.Intent
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -19,13 +20,20 @@ import com.github.abusalam.gps_coordinates.data.AppDatabase
 import com.github.abusalam.gps_coordinates.data.BackupInfo
 import com.github.abusalam.gps_coordinates.data.BackupManager
 import com.github.abusalam.gps_coordinates.data.BackupResult
+import com.github.abusalam.gps_coordinates.data.CandidateUrlResult
 import com.github.abusalam.gps_coordinates.data.Coordinate
+import com.github.abusalam.gps_coordinates.data.GoogleMapsLinkParser
+import com.github.abusalam.gps_coordinates.data.InternetConnectionStatus
+import com.github.abusalam.gps_coordinates.data.NetworkUtils
 import com.github.abusalam.gps_coordinates.data.RestoreResult
+import com.github.abusalam.gps_coordinates.data.SharedLocationData
+import com.github.abusalam.gps_coordinates.data.SharedLocationParseResult
 import com.google.android.gms.location.LocationCallback
 import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -66,6 +74,23 @@ data class GnssSatelliteInfo(
     val usedInFix: Boolean = true
 )
 
+sealed interface SharedLocationUiState {
+    data object Idle : SharedLocationUiState
+    data class Loading(val previewText: String?) : SharedLocationUiState
+    data class ResolvingInWebView(
+        val url: String,
+        val fallbackLabel: String?,
+        val originalUrl: String?
+    ) : SharedLocationUiState
+    data class Ready(val location: SharedLocationData) : SharedLocationUiState
+    data class Error(
+        val message: String,
+        val rawText: String?,
+        val canRetry: Boolean = false,
+        val isOffline: Boolean = false
+    ) : SharedLocationUiState
+}
+
 class LocationViewModel(application: Application) : AndroidViewModel(application) {
 
     private val fusedLocationClient = LocationServices.getFusedLocationProviderClient(application)
@@ -100,6 +125,14 @@ class LocationViewModel(application: Application) : AndroidViewModel(application
     private val _autoRestoreMessage = MutableStateFlow<String?>(null)
     val autoRestoreMessage: StateFlow<String?> = _autoRestoreMessage.asStateFlow()
 
+    private val _sharedLocationState = MutableStateFlow<SharedLocationUiState>(SharedLocationUiState.Idle)
+    val sharedLocationState: StateFlow<SharedLocationUiState> = _sharedLocationState.asStateFlow()
+
+    private var sharedLocationJob: Job? = null
+    private var lastIncomingDataString: String? = null
+    private var lastIncomingExtraText: String? = null
+    private var lastIncomingExtraSubject: String? = null
+
     init {
         viewModelScope.launch {
             refreshBackupInfo()
@@ -108,6 +141,163 @@ class LocationViewModel(application: Application) : AndroidViewModel(application
                 _autoRestoreMessage.value = "Automatically restored ${autoRestoreResult.count} waypoints from device backup."
             }
             refreshBackupInfo()
+        }
+    }
+
+    fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        val action = intent.action ?: return
+
+        val dataString: String?
+        val extraText: String?
+        val extraSubject: String?
+
+        when (action) {
+            Intent.ACTION_SEND -> {
+                val mimeType = intent.type
+                if (mimeType != null && mimeType != "*/*" && !mimeType.startsWith("text/")) return
+                dataString = runCatching { intent.dataString }.getOrNull()
+                extraText = runCatching {
+                    intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+                        ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.let { item ->
+                            item.text?.toString() ?: item.uri?.toString()
+                        }
+                }.getOrNull()
+                extraSubject = runCatching {
+                    intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString()
+                }.getOrNull()
+            }
+            Intent.ACTION_VIEW -> {
+                dataString = runCatching { intent.dataString }.getOrNull()
+                extraText = null
+                extraSubject = null
+            }
+            else -> return
+        }
+
+        if (dataString.isNullOrBlank() && extraText.isNullOrBlank()) return
+
+        lastIncomingDataString = dataString
+        lastIncomingExtraText = extraText
+        lastIncomingExtraSubject = extraSubject
+
+        resolveSharedLocation(dataString, extraText, extraSubject)
+    }
+
+    fun retrySharedLocationResolution() {
+        resolveSharedLocation(lastIncomingDataString, lastIncomingExtraText, lastIncomingExtraSubject)
+    }
+
+    fun onWebViewLocationResolved(data: SharedLocationData) {
+        val textLabel = GoogleMapsLinkParser.extractLabelFromSharedText(lastIncomingExtraText, lastIncomingExtraSubject)
+        _sharedLocationState.value = SharedLocationUiState.Ready(
+            data.copy(label = textLabel ?: data.label)
+        )
+    }
+
+    fun onWebViewResolutionFailed(url: String?, errorMessage: String? = null) {
+        val raw = lastIncomingExtraText ?: lastIncomingDataString ?: url
+        val connectivity = NetworkUtils.checkInternetConnection(getApplication())
+        if (connectivity is InternetConnectionStatus.Unavailable) {
+            _sharedLocationState.value = SharedLocationUiState.Error(
+                message = connectivity.reason,
+                rawText = raw,
+                canRetry = true,
+                isOffline = true
+            )
+            return
+        }
+
+        _sharedLocationState.value = SharedLocationUiState.Error(
+            message = errorMessage ?: "Could not extract GPS coordinates from the Google Maps link.",
+            rawText = raw,
+            canRetry = true
+        )
+    }
+
+    fun dismissSharedLocation() {
+        sharedLocationJob?.cancel()
+        _sharedLocationState.value = SharedLocationUiState.Idle
+    }
+
+    private fun resolveSharedLocation(
+        dataString: String?,
+        extraText: String?,
+        extraSubject: String?
+    ) {
+        sharedLocationJob?.cancel()
+
+        // 1. Fast synchronous path if coordinates are already present in URI/text (works offline)
+        val immediate = GoogleMapsLinkParser.parseCoordinatesFromInput(dataString, extraText, extraSubject)
+        if (immediate != null) {
+            _sharedLocationState.value = SharedLocationUiState.Ready(immediate)
+            return
+        }
+
+        val preview = extraText ?: dataString
+
+        // 2. Verify we have a valid Google Maps link before making any network check/call
+        val candidateCheck = GoogleMapsLinkParser.prepareCandidateUrl(dataString, extraText)
+        if (candidateCheck is CandidateUrlResult.Invalid) {
+            _sharedLocationState.value = SharedLocationUiState.Error(
+                message = candidateCheck.message,
+                rawText = preview,
+                canRetry = false
+            )
+            return
+        }
+
+        // 3. Check for an active, validated internet connection before resolving shortened/remote URLs
+        val connectivity = NetworkUtils.checkInternetConnection(getApplication())
+        if (connectivity is InternetConnectionStatus.Unavailable) {
+            _sharedLocationState.value = SharedLocationUiState.Error(
+                message = connectivity.reason,
+                rawText = preview,
+                canRetry = true,
+                isOffline = true
+            )
+            return
+        }
+
+        _sharedLocationState.value = SharedLocationUiState.Loading(preview)
+
+        sharedLocationJob = viewModelScope.launch {
+            when (val result = GoogleMapsLinkParser.resolveAndParse(dataString, extraText, extraSubject)) {
+                is SharedLocationParseResult.Success -> {
+                    _sharedLocationState.value = SharedLocationUiState.Ready(result.data)
+                }
+                is SharedLocationParseResult.RequiresWebView -> {
+                    val webViewConnectivity = NetworkUtils.checkInternetConnection(getApplication())
+                    if (webViewConnectivity is InternetConnectionStatus.Unavailable) {
+                        _sharedLocationState.value = SharedLocationUiState.Error(
+                            message = webViewConnectivity.reason,
+                            rawText = preview,
+                            canRetry = true,
+                            isOffline = true
+                        )
+                    } else {
+                        _sharedLocationState.value = SharedLocationUiState.ResolvingInWebView(
+                            url = result.url,
+                            fallbackLabel = result.fallbackLabel,
+                            originalUrl = result.originalUrl
+                        )
+                    }
+                }
+                is SharedLocationParseResult.Failure -> {
+                    val postCheck = NetworkUtils.checkInternetConnection(getApplication())
+                    val isOfflineNow = postCheck is InternetConnectionStatus.Unavailable
+                    _sharedLocationState.value = SharedLocationUiState.Error(
+                        message = if (isOfflineNow) {
+                            (postCheck as InternetConnectionStatus.Unavailable).reason
+                        } else {
+                            result.message
+                        },
+                        rawText = preview,
+                        canRetry = result.retryableUrl != null || isOfflineNow,
+                        isOffline = isOfflineNow
+                    )
+                }
+            }
         }
     }
 

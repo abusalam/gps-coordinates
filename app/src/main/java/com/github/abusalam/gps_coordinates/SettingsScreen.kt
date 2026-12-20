@@ -561,9 +561,9 @@ fun SettingsScreen(
                             @Suppress("DEPRECATION")
                             context.packageManager.getPackageInfo(context.packageName, 0)
                         }
-                        packageInfo.versionName ?: "1.2"
+                        packageInfo.versionName ?: "1.4"
                     } catch (_: Exception) {
-                        "1.2"
+                        "1.4"
                     }
                 }
 

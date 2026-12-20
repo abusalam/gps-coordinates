@@ -1,5 +1,5 @@
 <resources>
-    <style name="Theme.GPSCoordinates" parent="Theme.MaterialComponents.Light" />
+    <style name="Theme.GPSCoordinates" parent="Theme.Material3.Dark.NoActionBar" />
 
     <style name="Theme.GPSCoordinates.Splash" parent="Theme.SplashScreen">
         <!-- Force the overall window background to solid white so the circular icon pops -->
